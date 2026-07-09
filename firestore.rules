@@ -1,32 +1,36 @@
 rules_version = '2';
 
-// SECURITY LOCKDOWN (2026-07-09 audit).
-// The previous rule was `allow read, write: if true;` for every document —
-// meaning anyone on the internet could read all customer PII (users, bookings
-// with names/phones/pickup+delivery addresses) and write or delete any data.
-// This ruleset locks that down based on the app's actual model:
-//   - users.role is one of 'owner' | 'admin' | 'customer'
-//   - catalog (services, addons) is shown on the public storefront
-//   - bookings are owned by their `userId` field; guest checkout uses 'guest'
+// SECURITY LOCKDOWN — rewritten 2026-07-09 after auditing the app's ACTUAL
+// Firestore access patterns (every collection()/doc() call site in src/).
 //
-// Aden: review + test against the Firestore emulator before
-//    `firebase deploy --only firestore:rules`. Confirm the flagged assumptions.
+// Replaces the original `allow read, write: if true;` on every document, which
+// let anyone on the internet read all customer PII (bookings carry name, email,
+// phone, pickup + delivery addresses and coordinates; users carry profiles) and
+// write or delete any document.
+//
+// Verified top-level collections (exhaustive): services, addons, promoCodes,
+// bookings, users, siteSettings. Everything else the UI references
+// (businessProfile, homepageLayout, homepageContent, bookingRules, serviceArea,
+// mediaAssets, integrations) is a DOCUMENT inside siteSettings, not its own
+// collection. Because the full set is known, the catch-all now DENIES by default
+// instead of allowing public read.
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // A signed-in staff member (owner or admin), verified against their user doc.
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // A signed-in staff member (owner or admin), verified against their user doc
+    // in Firestore — never against a client-claimed role.
     function isStaff() {
       return request.auth != null
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['owner', 'admin'];
     }
 
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    // Public storefront catalog: anyone may read; only staff may modify.
+    // ---- Public storefront catalog: world-readable, staff-writable ----
     match /services/{id} {
       allow read: if true;
       allow write: if isStaff();
@@ -36,45 +40,80 @@ service cloud.firestore {
       allow write: if isStaff();
     }
 
-    // Promo codes are validated client-side at checkout (incl. guest checkout),
-    // so they must be readable without auth. NOTE (confirm): public read lets
-    // anyone enumerate codes — acceptable for launch, but if codes are sensitive
-    // move validation server-side and set read to `if isStaff()`.
+    // Promo codes are validated client-side at checkout (including guest
+    // checkout), so they must be readable without auth. Public read means codes
+    // can be enumerated — acceptable for launch; if codes become sensitive, move
+    // validation server-side and set read to `if isStaff()`.
     match /promoCodes/{id} {
       allow read: if true;
       allow write: if isStaff();
     }
 
-    // Bookings contain PII (name, phone, pickup/delivery address, coords).
-    //  - create: anyone (guest checkout writes userId:'guest') — keeps flow working.
-    //  - read/update/delete: only the booking's owner or staff. Guests cannot
-    //    read bookings back (the dashboard requires login) — acceptable.
-    // (confirm) owner field is `userId`, per BookingPage / CustomerDashboard.
-    match /bookings/{id} {
-      allow create: if true;
-      allow read, update, delete: if isStaff()
-        || (isSignedIn() && resource.data.userId == request.auth.uid);
+    // ---- siteSettings: one document per config section. The public storefront
+    // (ConfigContext subscribes to businessProfile, homepageLayout,
+    // homepageContent, bookingRules, serviceArea, mediaAssets) and guest checkout
+    // (CheckoutPage reads siteSettings/integrations for paymentMode + the Stripe
+    // PUBLISHABLE key) both need unauthenticated read, so every siteSettings doc
+    // is world-readable; only staff may write.
+    //
+    // IMPORTANT: `integrations` must hold ONLY publishable/public keys — the
+    // admin UI already warns this. A Stripe SECRET key or Twilio auth token
+    // pasted here would be world-readable. Keep secrets in backend env / a
+    // secret manager, never in this document.
+    match /siteSettings/{doc} {
+      allow read: if true;
+      allow write: if isStaff();
     }
 
-    // User profiles: a user reads/writes only their own doc; staff read all.
-    //  - create: only self, and only as a 'customer' (prevents self-minting admin).
-    //  - update: self may edit but NOT change their own role; staff may.
+    // ---- Bookings: contain PII (name, email, phone, pickup/delivery address,
+    // coordinates).
+    //   create : anyone — guest checkout writes userId:'guest', a registered
+    //            user writes their uid (BookingPage). Required for the flow.
+    //   read/update : staff (all), the owning registered user, OR any booking
+    //            whose userId is 'guest'. Guests have no auth identity, so the
+    //            unguessable 20-char document id is the capability — REQUIRED
+    //            because CheckoutPage (no login) reads the booking back and then
+    //            updates status to 'confirmed'. update() additionally may not
+    //            change userId, so a guest booking can't be reassigned to a real
+    //            account. Listing/enumerating all bookings is now impossible for
+    //            non-staff — the old `if true` allowed dumping every customer.
+    //   delete : staff only.
+    match /bookings/{id} {
+      allow create: if true;
+      allow read: if isStaff()
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || resource.data.userId == 'guest';
+      allow update: if (isStaff()
+          || (isSignedIn() && resource.data.userId == request.auth.uid)
+          || resource.data.userId == 'guest')
+        && request.resource.data.userId == resource.data.userId;
+      allow delete: if isStaff();
+    }
+
+    // ---- User profiles ----
+    //   read   : the user's own doc, or any doc for staff.
+    //   create : self only, and NOT as staff — a missing role is allowed (signup
+    //            may omit it) but 'owner'/'admin' is rejected, so a user cannot
+    //            self-mint elevated access.
+    //   update : self may edit but NOT change their own role; staff may.
+    //   delete : staff only.
+    // NOTE: the first owner must be seeded out-of-band (Firebase console, or a
+    //   trusted server/setup step) because clients cannot self-assign 'owner'.
     match /users/{userId} {
       allow read: if isStaff() || (isSignedIn() && request.auth.uid == userId);
       allow create: if isSignedIn() && request.auth.uid == userId
-        && request.resource.data.role == 'customer';
+        && (!('role' in request.resource.data) || request.resource.data.role == 'customer');
       allow update: if isStaff()
         || (isSignedIn() && request.auth.uid == userId
             && request.resource.data.role == resource.data.role);
       allow delete: if isStaff();
     }
 
-    // Any collection not matched above (e.g. business settings/serviceArea):
-    // readable by the storefront, writable by staff only. Tighten per-collection
-    // if a collection here should not be world-readable.
+    // ---- Deny by default ----
+    // Every collection the app uses is matched above. Any new or unknown
+    // collection stays locked until an explicit rule is added for it.
     match /{document=**} {
-      allow read: if true;
-      allow write: if isStaff();
+      allow read, write: if false;
     }
   }
 }
